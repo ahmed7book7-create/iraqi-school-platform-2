@@ -54,12 +54,16 @@ docker compose ps
 docker compose exec postgres pg_isready -U isp_migrator -d iraqi_school_platform
 ```
 
-للتحقق من قابلية إعادة تشغيل `minio-init` ومن صلاحيات مستخدم S3 المقيد (`isp_app_storage`) — القراءة/الكتابة/الحذف داخل `isp-documents` فقط ومنع الإدارة أو الوصول إلى Bucket آخر:
+للتحقق من قابلية إعادة تشغيل `minio-init` (بإجبار إعادة التشغيل وفحص السجلات وحالة الخروج `Exited (0)`) ومن صلاحيات مستخدم S3 المقيد (`isp_app_storage`) داخل `isp-documents` ومنعه من الإدارة أو الوصول إلى Bucket آخر:
 
 ```bash
-docker compose up -d minio-init
+docker compose up --force-recreate --no-deps minio-init
+docker compose ps -a minio-init
+docker compose logs minio-init
 npm run verify:minio
 ```
+
+> **ملاحظة حول بيانات اعتماد S3 الموجودة مسبقاً:** وجود المستخدم مسبقاً في MinIO لا يضمن تطابق كلمة سره مع قيمة `S3_SECRET_ACCESS_KEY` في `.env`؛ لذلك لا يقوم `minio-init` بتغيير كلمة المرور تلقائياً، وإذا تعذرت مصادقة بيانات الاعتماد يتوقف `minio-init` برسالة خطأ واضحة حتى تتم مطابقة `.env` أو إعادة إنشاء المستخدم يدوياً.
 
 ---
 

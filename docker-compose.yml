@@ -107,20 +107,55 @@ services:
           exit 1
         fi
 
-        if ! mc --json admin user info local "$${S3_ACCESS_KEY_ID}" | grep -q '"isp-bucket-rw"'; then
+        # Structured check on policyName field (avoids matching unrelated JSON text)
+        extract_user_policies() {
+          mc --json admin user info local "$1" \
+            | sed -n 's/.*"policyName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            | head -n 1 \
+            | tr ',' '\n'
+        }
+
+        if ! extract_user_policies "$${S3_ACCESS_KEY_ID}" | grep -Fxq "isp-bucket-rw"; then
           mc admin policy attach local isp-bucket-rw --user "$${S3_ACCESS_KEY_ID}"
         fi
 
-        # Verify user exists and policy isp-bucket-rw is actively attached
-        mc --json admin user info local "$${S3_ACCESS_KEY_ID}" | grep -q '"isp-bucket-rw"' || {
+        # Verify user's policyName field explicitly contains isp-bucket-rw
+        if ! extract_user_policies "$${S3_ACCESS_KEY_ID}" | grep -Fxq "isp-bucket-rw"; then
           echo "ERROR: Verification failed — policy 'isp-bucket-rw' is not attached to '$${S3_ACCESS_KEY_ID}'." >&2
           exit 1
-        }
+        fi
 
-        # Verify configured app credentials work against target bucket
-        mc alias set app_check http://minio:9000 "$${S3_ACCESS_KEY_ID}" "$${S3_SECRET_ACCESS_KEY}" >/dev/null
-        mc ls "app_check/$${S3_BUCKET}" >/dev/null
-        echo "MinIO initialization and user/policy verification succeeded."
+        # Verify effective policy via `mc admin user policy` (or policy entities if deprecated in mc build)
+        policy_cmd_exit=0
+        policy_cmd_out=$$(mc admin user policy local "$${S3_ACCESS_KEY_ID}" 2>&1) || policy_cmd_exit=$$?
+        if [ "$${policy_cmd_exit}" -eq 0 ]; then
+          if ! printf '%s\n' "$${policy_cmd_out}" | grep -Fq "arn:aws:s3:::$${S3_BUCKET}" || \
+             ! printf '%s\n' "$${policy_cmd_out}" | grep -Fq "arn:aws:s3:::$${S3_BUCKET}/*"; then
+            echo "ERROR: Effective policy from 'mc admin user policy' does not target bucket '$${S3_BUCKET}'." >&2
+            exit 1
+          fi
+        elif printf '%s\n' "$${policy_cmd_out}" | grep -qiE "deprecated|unknown command"; then
+          if ! mc --json admin policy entities local --policy isp-bucket-rw --user "$${S3_ACCESS_KEY_ID}" \
+            | sed -n 's/.*"user"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+            | grep -Fxq "$${S3_ACCESS_KEY_ID}"; then
+            echo "ERROR: Policy entity binding check failed for '$${S3_ACCESS_KEY_ID}' and 'isp-bucket-rw'." >&2
+            exit 1
+          fi
+        else
+          echo "ERROR: Failed inspecting user policy via 'mc admin user policy': $${policy_cmd_out}" >&2
+          exit 1
+        fi
+
+        # Note: Existing user presence does NOT prove its secret matches S3_SECRET_ACCESS_KEY in .env.
+        # Passwords are never overwritten automatically; fail loudly if authentication does not match.
+        if ! mc alias set app_check http://minio:9000 "$${S3_ACCESS_KEY_ID}" "$${S3_SECRET_ACCESS_KEY}" >/dev/null 2>&1 || \
+           ! mc ls "app_check/$${S3_BUCKET}" >/dev/null 2>&1; then
+          echo "ERROR: Credential authentication failed for '$${S3_ACCESS_KEY_ID}' against bucket '$${S3_BUCKET}'." >&2
+          echo "NOTE: An existing MinIO user's secret is NOT auto-updated when S3_SECRET_ACCESS_KEY changes in .env." >&2
+          echo "Ensure S3_SECRET_ACCESS_KEY matches the stored user or recreate the user manually." >&2
+          exit 1
+        fi
+        echo "MinIO initialization, policy binding, and credential verification succeeded."
     restart: 'no'
 
   app:
