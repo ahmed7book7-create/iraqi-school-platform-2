@@ -77,9 +77,14 @@ npm run verify:minio
    ```bash
    npm run dev
    ```
-3. التحقق من نقطة الفحص الصحية:
+3. التحقق من نقاط الفحص الصحية (التمييز بين صحة العملية وجاهزية الخدمات التابعة):
    ```bash
-   curl http://localhost:3000/api/health
+   # صحة عملية الخادم (يجب أن تعيد 200 OK)
+   curl -i http://localhost:3000/api/health/live
+
+   # جاهزية الخدمات التابعة والصحة الشاملة (تعيد 503 not_ready في الدفعة 0.1 لغياب DATABASE_URL ومجسات الاتصال التشغيلية)
+   curl -i http://localhost:3000/api/health/ready
+   curl -i http://localhost:3000/api/health
    ```
 4. تشغيل الفحوصات والاختبارات والبناء (عميل + خادم):
    ```bash

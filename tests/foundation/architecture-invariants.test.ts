@@ -38,4 +38,19 @@ describe('Architecture v1.2 Foundation Invariants', () => {
       }),
     ).toThrow();
   });
+
+  it('rejects isp_migrator in runtime DATABASE_URL and rejects S3_ACCESS_KEY_ID matching MINIO_ROOT_USER', () => {
+    expect(() =>
+      parseEnv({
+        DATABASE_URL: 'postgresql://isp_migrator:pass@localhost:5432/iraqi_school_platform',
+      }),
+    ).toThrow();
+
+    expect(() =>
+      parseEnv({
+        MINIO_ROOT_USER: 'minio_admin',
+        S3_ACCESS_KEY_ID: 'minio_admin',
+      }),
+    ).toThrow();
+  });
 });

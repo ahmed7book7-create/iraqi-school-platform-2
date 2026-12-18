@@ -59,6 +59,11 @@ services:
       - -c
       - |
         set -eu
+        if [ "$${S3_ACCESS_KEY_ID}" = "$${MINIO_ROOT_USER}" ]; then
+          echo "ERROR: S3_ACCESS_KEY_ID must NOT equal MINIO_ROOT_USER. Configure a dedicated least-privilege application account in .env." >&2
+          exit 1
+        fi
+
         attempt=0
         max_attempts=15
         until mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" >/dev/null 2>&1; do
