@@ -125,24 +125,26 @@ services:
           exit 1
         fi
 
-        # Verify effective policy via `mc admin user policy` (or policy entities if deprecated in mc build)
-        policy_cmd_exit=0
-        policy_cmd_out=$$(mc admin user policy local "$${S3_ACCESS_KEY_ID}" 2>&1) || policy_cmd_exit=$$?
-        if [ "$${policy_cmd_exit}" -eq 0 ]; then
-          if ! printf '%s\n' "$${policy_cmd_out}" | grep -Fq "arn:aws:s3:::$${S3_BUCKET}" || \
-             ! printf '%s\n' "$${policy_cmd_out}" | grep -Fq "arn:aws:s3:::$${S3_BUCKET}/*"; then
-            echo "ERROR: Effective policy from 'mc admin user policy' does not target bucket '$${S3_BUCKET}'." >&2
-            exit 1
-          fi
-        elif printf '%s\n' "$${policy_cmd_out}" | grep -qiE "deprecated|unknown command"; then
-          if ! mc --json admin policy entities local --policy isp-bucket-rw --user "$${S3_ACCESS_KEY_ID}" \
-            | sed -n 's/.*"user"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-            | grep -Fxq "$${S3_ACCESS_KEY_ID}"; then
-            echo "ERROR: Policy entity binding check failed for '$${S3_ACCESS_KEY_ID}' and 'isp-bucket-rw'." >&2
-            exit 1
-          fi
-        else
-          echo "ERROR: Failed inspecting user policy via 'mc admin user policy': $${policy_cmd_out}" >&2
+        # Verify explicit user-policy binding via MinIO Community `mc admin policy entities`
+        entities_json=$$(mc --json admin policy entities local --policy isp-bucket-rw --user "$${S3_ACCESS_KEY_ID}")
+        if ! printf '%s\n' "$${entities_json}" \
+          | sed -n 's/.*"user"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+          | grep -Fxq "$${S3_ACCESS_KEY_ID}"; then
+          echo "ERROR: Policy entity check failed — user '$${S3_ACCESS_KEY_ID}' missing from userMappings." >&2
+          exit 1
+        fi
+        if ! printf '%s\n' "$${entities_json}" \
+          | sed -n 's/.*"policy"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+          | grep -Fxq "isp-bucket-rw"; then
+          echo "ERROR: Policy entity check failed — policy 'isp-bucket-rw' missing from policyMappings." >&2
+          exit 1
+        fi
+
+        # Verify the bound policy definition itself still targets only S3_BUCKET
+        policy_doc=$$(mc admin policy info local isp-bucket-rw)
+        if ! printf '%s\n' "$${policy_doc}" | grep -Fq "arn:aws:s3:::$${S3_BUCKET}" || \
+           ! printf '%s\n' "$${policy_doc}" | grep -Fq "arn:aws:s3:::$${S3_BUCKET}/*"; then
+          echo "ERROR: Policy 'isp-bucket-rw' does not target bucket '$${S3_BUCKET}'." >&2
           exit 1
         fi
 

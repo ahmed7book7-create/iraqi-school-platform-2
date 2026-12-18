@@ -4,7 +4,8 @@ set -euo pipefail
 # Verifies least-privilege MinIO/S3 permissions against a running local Docker MinIO service:
 # 1. App user CAN upload, read, and delete objects inside S3_BUCKET.
 # 2. App user CANNOT run MinIO admin commands (asserts explicit Access Denied).
-# 3. App user CANNOT list, read, write, delete, or create another bucket (asserts explicit Access Denied).
+# 3. App user CANNOT list, read, write, delete, or create another bucket (asserts explicit Access Denied,
+#    and verifies via root_admin that the unauthorized bucket was NOT created).
 # Cleanup strictly removes ONLY the unique probe object and probe bucket created by this run.
 
 if [ -f .env ]; then
@@ -55,8 +56,24 @@ docker compose run --rm --no-deps -T \
 
     assert_access_denied() {
       label="$1"
+      shift
       cmd_exit=0
       cmd_out="$("$@" 2>&1)" || cmd_exit=$?
+      if [ "${cmd_exit}" -eq 0 ]; then
+        echo "ERROR: Security violation — ${label} unexpectedly succeeded." >&2
+        exit 1
+      fi
+      if ! printf "%s\n" "${cmd_out}" | grep -qiE "access denied|forbidden|not authorized"; then
+        echo "ERROR: ${label} failed for an unexpected reason (not AccessDenied): ${cmd_out}" >&2
+        exit 1
+      fi
+    }
+
+    assert_pipe_denied() {
+      label="$1"
+      target="$2"
+      cmd_exit=0
+      cmd_out="$(printf "denied" | mc pipe "${target}" 2>&1)" || cmd_exit=$?
       if [ "${cmd_exit}" -eq 0 ]; then
         echo "ERROR: Security violation — ${label} unexpectedly succeeded." >&2
         exit 1
@@ -70,9 +87,13 @@ docker compose run --rm --no-deps -T \
     mc alias set root_admin http://minio:9000 "${MINIO_ROOT_USER}" "${MINIO_ROOT_PASSWORD}" >/dev/null
     mc alias set app_user http://minio:9000 "${S3_ACCESS_KEY_ID}" "${S3_SECRET_ACCESS_KEY}" >/dev/null
 
-    # Safety guard: never collide with pre-existing buckets or files
+    # Pre-flight collision guards: abort if any probe resource name already exists
     if mc ls "root_admin/${PROBE_BUCKET}" >/dev/null 2>&1; then
       echo "ERROR: Probe bucket '${PROBE_BUCKET}' already exists; aborting without modifying it." >&2
+      exit 1
+    fi
+    if mc ls "root_admin/${PROBE_CREATE_BUCKET}" >/dev/null 2>&1; then
+      echo "ERROR: Probe create-bucket '${PROBE_CREATE_BUCKET}' already exists; aborting without modifying it." >&2
       exit 1
     fi
     if mc stat "root_admin/${S3_BUCKET}/${PROBE_FILE}" >/dev/null 2>&1; then
@@ -109,11 +130,15 @@ docker compose run --rm --no-deps -T \
 
     assert_access_denied "mc ls other bucket" mc ls "app_user/${PROBE_BUCKET}"
     assert_access_denied "mc cat other bucket" mc cat "app_user/${PROBE_BUCKET}/secret.txt"
-    assert_access_denied "mc cp/pipe other bucket" sh -c "printf denied | mc pipe \"app_user/${PROBE_BUCKET}/deny.txt\""
+    assert_pipe_denied "mc pipe other bucket" "app_user/${PROBE_BUCKET}/deny.txt"
     assert_access_denied "mc rm other bucket" mc rm "app_user/${PROBE_BUCKET}/secret.txt"
     assert_access_denied "mc mb unauthorized bucket" mc mb "app_user/${PROBE_CREATE_BUCKET}"
 
-    # Confirm the forbidden bucket object remained untouched
+    # Verify via root_admin that the unauthorized bucket was NOT created and probe secret object is intact
+    if mc ls "root_admin/${PROBE_CREATE_BUCKET}" >/dev/null 2>&1; then
+      echo "ERROR: Security violation — unauthorized bucket '${PROBE_CREATE_BUCKET}' exists despite mc mb denial." >&2
+      exit 1
+    fi
     mc stat "root_admin/${PROBE_BUCKET}/secret.txt" >/dev/null
-    echo "PASS: Cross-bucket read/write/delete and bucket creation are explicitly denied."
+    echo "PASS: Cross-bucket read/write/delete and bucket creation are explicitly denied and verified via admin."
   '
