@@ -54,6 +54,13 @@ docker compose ps
 docker compose exec postgres pg_isready -U isp_migrator -d iraqi_school_platform
 ```
 
+للتحقق من قابلية إعادة تشغيل `minio-init` ومن صلاحيات مستخدم S3 المقيد (`isp_app_storage`) — القراءة/الكتابة/الحذف داخل `isp-documents` فقط ومنع الإدارة أو الوصول إلى Bucket آخر:
+
+```bash
+docker compose up -d minio-init
+npm run verify:minio
+```
+
 ---
 
 ## 4. تشغيل التطبيق وفحص الجودة محلياً

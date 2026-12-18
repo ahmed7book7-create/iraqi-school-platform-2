@@ -59,11 +59,21 @@ services:
       - -c
       - |
         set -eu
+        attempt=0
+        max_attempts=15
         until mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}" >/dev/null 2>&1; do
+          attempt=$$((attempt + 1))
+          if [ "$${attempt}" -ge "$${max_attempts}" ]; then
+            echo "ERROR: Failed to authenticate MinIO root alias after $${max_attempts} attempts." >&2
+            mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
+            exit 1
+          fi
           sleep 2
         done
+
         mc mb --ignore-existing "local/$${S3_BUCKET}"
         mc anonymous set none "local/$${S3_BUCKET}"
+
         cat <<EOF >/tmp/isp-app-policy.json
         {
           "Version": "2012-10-17",
@@ -81,10 +91,36 @@ services:
           ]
         }
         EOF
+        # `mc admin policy create` creates or updates the policy idempotently
         mc admin policy create local isp-bucket-rw /tmp/isp-app-policy.json
-        mc admin user add local "$${S3_ACCESS_KEY_ID}" "$${S3_SECRET_ACCESS_KEY}" >/dev/null 2>&1 || true
-        mc admin policy attach local isp-bucket-rw --user "$${S3_ACCESS_KEY_ID}"
         rm -f /tmp/isp-app-policy.json
+        mc admin policy info local isp-bucket-rw >/dev/null
+
+        user_info_exit=0
+        user_info_out=$$(mc --json admin user info local "$${S3_ACCESS_KEY_ID}" 2>&1) || user_info_exit=$$?
+        if [ "$${user_info_exit}" -eq 0 ]; then
+          echo "MinIO user '$${S3_ACCESS_KEY_ID}' already exists."
+        elif echo "$${user_info_out}" | grep -qiE "does not exist|not found"; then
+          mc admin user add local "$${S3_ACCESS_KEY_ID}" "$${S3_SECRET_ACCESS_KEY}"
+        else
+          echo "ERROR: Failed inspecting MinIO user '$${S3_ACCESS_KEY_ID}': $${user_info_out}" >&2
+          exit 1
+        fi
+
+        if ! mc --json admin user info local "$${S3_ACCESS_KEY_ID}" | grep -q '"isp-bucket-rw"'; then
+          mc admin policy attach local isp-bucket-rw --user "$${S3_ACCESS_KEY_ID}"
+        fi
+
+        # Verify user exists and policy isp-bucket-rw is actively attached
+        mc --json admin user info local "$${S3_ACCESS_KEY_ID}" | grep -q '"isp-bucket-rw"' || {
+          echo "ERROR: Verification failed — policy 'isp-bucket-rw' is not attached to '$${S3_ACCESS_KEY_ID}'." >&2
+          exit 1
+        }
+
+        # Verify configured app credentials work against target bucket
+        mc alias set app_check http://minio:9000 "$${S3_ACCESS_KEY_ID}" "$${S3_SECRET_ACCESS_KEY}" >/dev/null
+        mc ls "app_check/$${S3_BUCKET}" >/dev/null
+        echo "MinIO initialization and user/policy verification succeeded."
     restart: 'no'
 
   app:
