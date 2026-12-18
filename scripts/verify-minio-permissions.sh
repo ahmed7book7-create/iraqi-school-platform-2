@@ -5,7 +5,7 @@ set -euo pipefail
 # 1. App user CAN upload, read, and delete objects inside S3_BUCKET.
 # 2. App user CANNOT run MinIO admin commands (asserts explicit Access Denied).
 # 3. App user CANNOT list, read, write, delete, or create another bucket (asserts explicit Access Denied,
-#    and verifies via root_admin that the unauthorized bucket was NOT created).
+#    and proves via root_admin live listing + explicit NoSuchBucket check that it was NOT created).
 # Cleanup strictly removes ONLY the unique probe object and probe bucket created by this run.
 
 if [ -f .env ]; then
@@ -54,6 +54,59 @@ docker compose run --rm --no-deps -T \
     }
     trap cleanup EXIT
 
+    # Distinguishes explicit NotFound from connection/auth/server errors.
+    # Succeeds ONLY when root_admin live bucket listing succeeds AND bucket is absent,
+    # and direct `mc stat` explicitly returns a NotFound/NoSuchBucket error.
+    assert_bucket_absent() {
+      target_bucket="$1"
+      context_msg="$2"
+
+      list_exit=0
+      list_out="$(mc --json ls root_admin 2>&1)" || list_exit=$?
+      if [ "${list_exit}" -ne 0 ]; then
+        echo "ERROR: ${context_msg} — failed querying MinIO bucket list via root_admin: ${list_out}" >&2
+        exit 1
+      fi
+
+      if printf "%s\n" "${list_out}" \
+        | sed -n "s/.*\"key\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+        | sed "s|/$||" \
+        | grep -Fxq "${target_bucket}"; then
+        echo "ERROR: ${context_msg} — bucket '\''${target_bucket}'\'' exists." >&2
+        exit 1
+      fi
+
+      stat_exit=0
+      stat_out="$(mc stat "root_admin/${target_bucket}" 2>&1)" || stat_exit=$?
+      if [ "${stat_exit}" -eq 0 ]; then
+        echo "ERROR: ${context_msg} — bucket '\''${target_bucket}'\'' exists on direct stat." >&2
+        exit 1
+      fi
+
+      if ! printf "%s\n" "${stat_out}" | grep -qiE "bucket does not exist|nosuchbucket|does not exist|404 not found"; then
+        echo "ERROR: ${context_msg} — direct stat failed for non-NotFound reason: ${stat_out}" >&2
+        exit 1
+      fi
+    }
+
+    assert_object_absent() {
+      target_bucket="$1"
+      target_object="$2"
+      context_msg="$3"
+
+      stat_exit=0
+      stat_out="$(mc stat "root_admin/${target_bucket}/${target_object}" 2>&1)" || stat_exit=$?
+      if [ "${stat_exit}" -eq 0 ]; then
+        echo "ERROR: ${context_msg} — object '\''${target_bucket}/${target_object}'\'' already exists." >&2
+        exit 1
+      fi
+
+      if ! printf "%s\n" "${stat_out}" | grep -qiE "object does not exist|nosuchkey|does not exist|404 not found"; then
+        echo "ERROR: ${context_msg} — object stat failed for non-NotFound reason: ${stat_out}" >&2
+        exit 1
+      fi
+    }
+
     assert_access_denied() {
       label="$1"
       shift
@@ -63,7 +116,7 @@ docker compose run --rm --no-deps -T \
         echo "ERROR: Security violation — ${label} unexpectedly succeeded." >&2
         exit 1
       fi
-      if ! printf "%s\n" "${cmd_out}" | grep -qiE "access denied|forbidden|not authorized"; then
+      if ! printf "%s\n" "${cmd_out}" | grep -qiE "access denied|forbidden|not authorized|403"; then
         echo "ERROR: ${label} failed for an unexpected reason (not AccessDenied): ${cmd_out}" >&2
         exit 1
       fi
@@ -78,7 +131,7 @@ docker compose run --rm --no-deps -T \
         echo "ERROR: Security violation — ${label} unexpectedly succeeded." >&2
         exit 1
       fi
-      if ! printf "%s\n" "${cmd_out}" | grep -qiE "access denied|forbidden|not authorized"; then
+      if ! printf "%s\n" "${cmd_out}" | grep -qiE "access denied|forbidden|not authorized|403"; then
         echo "ERROR: ${label} failed for an unexpected reason (not AccessDenied): ${cmd_out}" >&2
         exit 1
       fi
@@ -87,19 +140,13 @@ docker compose run --rm --no-deps -T \
     mc alias set root_admin http://minio:9000 "${MINIO_ROOT_USER}" "${MINIO_ROOT_PASSWORD}" >/dev/null
     mc alias set app_user http://minio:9000 "${S3_ACCESS_KEY_ID}" "${S3_SECRET_ACCESS_KEY}" >/dev/null
 
-    # Pre-flight collision guards: abort if any probe resource name already exists
-    if mc ls "root_admin/${PROBE_BUCKET}" >/dev/null 2>&1; then
-      echo "ERROR: Probe bucket '${PROBE_BUCKET}' already exists; aborting without modifying it." >&2
-      exit 1
-    fi
-    if mc ls "root_admin/${PROBE_CREATE_BUCKET}" >/dev/null 2>&1; then
-      echo "ERROR: Probe create-bucket '${PROBE_CREATE_BUCKET}' already exists; aborting without modifying it." >&2
-      exit 1
-    fi
-    if mc stat "root_admin/${S3_BUCKET}/${PROBE_FILE}" >/dev/null 2>&1; then
-      echo "ERROR: Probe file '${PROBE_FILE}' already exists; aborting without modifying it." >&2
-      exit 1
-    fi
+    # Confirm root_admin connectivity and target S3_BUCKET presence before any checks
+    mc stat "root_admin/${S3_BUCKET}" >/dev/null
+
+    # Pre-flight collision guards: fail on pre-existing resources OR unexpected connection/auth errors
+    assert_bucket_absent "${PROBE_BUCKET}" "Pre-flight collision check"
+    assert_bucket_absent "${PROBE_CREATE_BUCKET}" "Pre-flight collision check"
+    assert_object_absent "${S3_BUCKET}" "${PROBE_FILE}" "Pre-flight collision check"
 
     # 1. Positive tests inside allowed bucket
     CREATED_PROBE_OBJECT=1
@@ -111,10 +158,7 @@ docker compose run --rm --no-deps -T \
     fi
     mc rm "app_user/${S3_BUCKET}/${PROBE_FILE}" >/dev/null
     CREATED_PROBE_OBJECT=0
-    if mc stat "app_user/${S3_BUCKET}/${PROBE_FILE}" >/dev/null 2>&1; then
-      echo "ERROR: Deleted test object still exists." >&2
-      exit 1
-    fi
+    assert_object_absent "${S3_BUCKET}" "${PROBE_FILE}" "Post-delete object check"
     echo "PASS: App user can upload, read, and delete inside ${S3_BUCKET}."
 
     # 2. Negative tests: admin operations must be explicitly denied
@@ -134,11 +178,8 @@ docker compose run --rm --no-deps -T \
     assert_access_denied "mc rm other bucket" mc rm "app_user/${PROBE_BUCKET}/secret.txt"
     assert_access_denied "mc mb unauthorized bucket" mc mb "app_user/${PROBE_CREATE_BUCKET}"
 
-    # Verify via root_admin that the unauthorized bucket was NOT created and probe secret object is intact
-    if mc ls "root_admin/${PROBE_CREATE_BUCKET}" >/dev/null 2>&1; then
-      echo "ERROR: Security violation — unauthorized bucket '${PROBE_CREATE_BUCKET}' exists despite mc mb denial." >&2
-      exit 1
-    fi
+    # Prove via root_admin live inventory + explicit NotFound check that unauthorized bucket was NOT created
+    assert_bucket_absent "${PROBE_CREATE_BUCKET}" "Post-denial unauthorized bucket verification"
     mc stat "root_admin/${PROBE_BUCKET}/secret.txt" >/dev/null
     echo "PASS: Cross-bucket read/write/delete and bucket creation are explicitly denied and verified via admin."
   '
