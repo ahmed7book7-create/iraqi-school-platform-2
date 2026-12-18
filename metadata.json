@@ -1,0 +1,6 @@
+{
+  "name": "Iraqi School Platform",
+  "description": "منظومة رقمية متكاملة لإدارة وتشغيل المدارس العراقية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
